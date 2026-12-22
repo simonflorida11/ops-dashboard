@@ -2661,8 +2661,14 @@ button.mix-row:hover .mix-label,button.mix-row:focus-visible .mix-label{text-dec
       trend.querySelector('.vf-head').after(controls);
     }
     original.replaceWith(cards(data,date));
+    if (window.zhihuiOpsActive?.(data,date)) {
+      host.querySelector('.zh-overview')?.replaceWith(window.renderZhihuiOverview(data,date));
+      const pool=host.querySelector('.vdp');
+      if (pool) pool.replaceWith(window.renderZhihuiPool(data,date,onDate));
+    }
   };
   window.renderProjectTeaser = function(flow,date,onOpen) {
+    if (window.zhihuiOpsActive?.(flow,date)) return window.renderZhihuiTeaser(flow,date,onOpen);
     const box=node('section','vf-teaser zh-teaser');
     const heading=node('div','zh-heading');
     const open=node('button','vf-open','查看项目');
@@ -2679,6 +2685,364 @@ button.mix-row:hover .mix-label,button.mix-row:focus-visible .mix-label{text-dec
     }
     box.append(grid);
     return box;
+  };
+})();
+
+(() => {
+  'use strict';
+  // 视频流量 · 新看板 zhihui-ops.zhilingtech.com（Simon 2026-12-22 同意接入）。
+  // 所选日期 >= videoFlow.zhihuiOps.displayFrom 时，「项目播放概览」「产品流量池」改读 zhihuiOps，
+  // 口径为按发布日截到所选日期（from 至所选日期）的累计；更早日期仍走旧版逐帖快照，逻辑不变。
+  const fmtN = new Intl.NumberFormat('zh-CN');
+  const PRODUCTS = [['水培','桌面水培'],['E40','E40 冲牙器'],['C20','C20 冲牙器'],['未归属','未归属']];
+  const prodName = p => (PRODUCTS.find(([k]) => k === p) || [p, p])[1];
+  const groupName = (p, prod) => prod === '未归属' ? p + '（未归属）' : p + '（' + (prod === '水培' ? '水培' : prod + '冲牙器') + '）';
+  const num = n => Number.isFinite(n) ? fmtN.format(n) : '—';
+  const signed = n => Number.isFinite(n) ? (n > 0 ? '+' : n < 0 ? '−' : '') + fmtN.format(Math.abs(n)) : '—';
+  const avgText = n => Number.isFinite(n) ? n.toLocaleString('zh-CN', {maximumFractionDigits: 1}) : '—';
+  function node(tag, cls, text) {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined && text !== null) e.textContent = text;
+    return e;
+  }
+  function button(text, cls, fn) {
+    const b = node('button', cls, text);
+    b.type = 'button';
+    if (fn) b.addEventListener('click', fn);
+    return b;
+  }
+  function link(url, text) {
+    let href = null;
+    try { const u = new URL(url); if (u.protocol === 'https:' && !u.username && !u.password) href = u.href; } catch {}
+    const a = node(href ? 'a' : 'span', '', text || '未提供标题');
+    if (href) { a.href = href; a.target = '_blank'; a.rel = 'noopener noreferrer'; }
+    return a;
+  }
+  const zhOf = flow => flow && flow.zhihuiOps && Array.isArray(flow.zhihuiOps.records) ? flow.zhihuiOps : null;
+  window.zhihuiOpsActive = function(flow, date) {
+    const z = zhOf(flow);
+    return Boolean(z && typeof date === 'string' && date >= (z.displayFrom || '2026-12-16') && date >= z.from);
+  };
+  const SUMS = ['posted','views','l3','l3v','zero','l2','plan'];
+  function sumRows(rows) {
+    const out = Object.fromEntries(SUMS.map(k => [k, 0]));
+    for (const r of rows) for (const k of SUMS) if (Number.isFinite(r[k])) out[k] += r[k];
+    out.belowPosts = out.posted - out.l3;
+    out.belowPlays = out.views - out.l3v;
+    return out;
+  }
+  function model(flow, date) {
+    const z = zhOf(flow);
+    const through = date < z.to ? date : z.to;
+    const inRange = r => r.d >= z.from && r.d <= through;
+    const cum = z.records.filter(inRange);
+    const day = z.records.filter(r => r.d === date);
+    return {z, date, through,
+      videos: (z.videos || []).filter(inRange),
+      pending: (z.pending || []).filter(inRange),
+      cum, day};
+  }
+  const pick = (rows, f) => f ? rows.filter(f) : rows;
+  const rangeText = m => m.z.from.replaceAll('-', '/') + '–' + m.through.replaceAll('-', '/');
+  const sourceText = m => '数据来自 zhihui-ops.zhilingtech.com（VD数据看板），按发布日归类，截至 ' + (m.z.asof || '同步时间未记录') + '（北京时间）。'
+    + '所选日期 ' + m.date + ' 显示发布日 ' + rangeText(m) + ' 发布的帖子在同步时的累计播放'
+    + (m.date > m.z.to ? '（所选日期晚于新看板最新日期 ' + m.z.to + '，按 ' + m.z.to + ' 显示）' : '')
+    + '；「当日」为所选日期当天发布的帖子。此口径与 2026-12-15 及以前的 VidFlowOS 逐帖快照不同。'
+    + '新看板不提供点赞、评论、分享，也不提供未达标帖子的逐条明细。';
+
+  function figure(label, value, key) {
+    const cell = node('span', 'vdp-figure');
+    const strong = node('strong', '', num(value));
+    if (key) strong.dataset.field = key;
+    cell.append(node('small', '', label), strong);
+    return cell;
+  }
+  function select(label, options, value, change) {
+    const wrap = node('label', 'vdp-select', label);
+    const field = node('select', 'clean');
+    field.setAttribute('aria-label', label);
+    for (const [v, text] of options) {
+      const o = node('option', '', text);
+      o.value = v;
+      field.append(o);
+    }
+    field.value = value;
+    field.addEventListener('change', () => change(field.value));
+    wrap.append(field);
+    return wrap;
+  }
+  function table(label, headings, rows) {
+    const scroll = node('div', 'vdp-scroll');
+    const t = node('table', 'vdp-table');
+    t.setAttribute('aria-label', label);
+    const hr = t.createTHead().insertRow();
+    for (const h of headings) { const th = node('th', '', h); th.scope = 'col'; hr.append(th); }
+    const body = t.createTBody();
+    for (const cells of rows) {
+      const tr = body.insertRow();
+      cells.forEach((c, i) => {
+        const cell = i === 0 ? node('th') : tr.insertCell();
+        if (i === 0) { cell.scope = 'row'; tr.append(cell); }
+        if (c instanceof Node) cell.append(c); else cell.textContent = c;
+      });
+    }
+    scroll.append(t);
+    return scroll;
+  }
+
+  window.renderZhihuiOverview = function(flow, date) {
+    const m = model(flow, date);
+    const total = sumRows(m.cum), today = sumRows(m.day);
+    const box = node('section', 'zh-overview');
+    box.setAttribute('aria-label', '项目播放概览');
+    const heading = node('div', 'zh-heading');
+    heading.append(node('h2', '', '项目播放概览'));
+    box.append(heading);
+    box.append(node('p', 'zh-scope', '新看板 zhihui-ops · 按发布日 ' + rangeText(m) + ' 累计 · 总发布 ' + num(total.posted) + ' 条 · 截至 ' + (m.z.asof || '') + '（北京时间）'));
+    const grid = node('div', 'zh-metrics');
+    for (const [key, title, value, dayValue, note] of [
+      ['plays', '总播放量', total.views, today.views, '发布日在所选范围内的全部帖子，在同步时的累计播放'],
+      ['effective', '有效播放量', total.l3v, today.l3v, '其中单帖累计播放达到 3,000 次的帖子的累计播放']]
+    ) {
+      const tile = node('article', 'zh-metric zh-' + key);
+      tile.dataset.projectMetric = key;
+      tile.title = note;
+      tile.append(node('h3', '', title));
+      const v = node('div', 'zh-number');
+      v.append(node('strong', '', num(value)), node('small', '', '次'));
+      tile.append(v);
+      const bottom = node('div', 'zh-delta');
+      const d = node('strong', '', signed(dayValue));
+      d.dataset.field = key + 'Day';
+      bottom.append(node('span', '', '当日发布帖播放'), d);
+      bottom.title = '所选日期当天发布的帖子，在同步时的' + (key === 'plays' ? '累计播放' : '有效播放（3000+ 帖）');
+      tile.append(bottom);
+      grid.append(tile);
+    }
+    box.append(grid);
+    const extra = node('div', 'vdp-pool-figures');
+    extra.dataset.zhihui = 'overview-extra';
+    extra.append(figure('当日发布', today.posted, 'dayPosted'), figure('总发布', total.posted, 'posted'),
+      figure('3000+ 视频', total.l3, 'l3'), figure('≥300 播放视频', total.l2, 'l2'), figure('0 播视频', total.zero, 'zero'));
+    box.append(extra);
+    box.append(node('p', 'zh-gap', sourceText(m)));
+    return box;
+  };
+
+  window.renderZhihuiTeaser = function(flow, date, onOpen) {
+    const m = model(flow, date);
+    const total = sumRows(m.cum);
+    const box = node('section', 'vf-teaser zh-teaser');
+    const heading = node('div', 'zh-heading');
+    const open = button('查看项目', 'vf-open', () => onOpen(date));
+    heading.append(node('h2', '', '智汇创想'), open);
+    box.append(heading, node('p', 'zh-scope', date + ' · 新看板按发布日 ' + rangeText(m) + ' 累计'));
+    const grid = node('div', 'zh-teaser-numbers');
+    for (const [title, value] of [['总播放量', total.views], ['有效播放量', total.l3v]]) {
+      const item = node('div');
+      item.append(node('span', '', title), node('strong', '', num(value)));
+      grid.append(item);
+    }
+    box.append(grid);
+    return box;
+  };
+
+  const poolState = {group: '', person: '', product: '', bucket: 'qualified', dimension: 'product', open: false, page: 0, date: null, daily: false, accounts: false};
+  window.renderZhihuiPool = function(flow, date, onDate) {
+    const m = model(flow, date);
+    if (poolState.date !== date) { poolState.date = date; poolState.page = 0; poolState.open = false; }
+    const root = node('section', 'vf-panel vdp');
+    root.setAttribute('aria-label', '水培与冲牙器达标流量池');
+    root.dataset.zhihui = 'pool';
+    const hdr = node('div', 'vdp-head');
+    hdr.append(node('h2', '', '产品流量池'), node('span', 'vdp-threshold', '单帖累计播放 ≥ 3,000'));
+    const filters = node('div', 'vdp-filters');
+    const overview = node('div', 'vdp-overview');
+    const cards = node('div', 'vdp-cards');
+    const dimensions = node('div', 'tiny-segments vdp-dimensions');
+    dimensions.setAttribute('role', 'group');
+    dimensions.setAttribute('aria-label', '流量池汇总维度');
+    const breakdown = node('div', 'vdp-breakdown');
+    const foot = node('div', 'vdp-foot');
+    const detail = node('div', 'vdp-detail');
+    const extras = node('div', 'vdp-zhihui-extra');
+    root.append(hdr, filters, overview, dimensions, cards, breakdown, foot, detail, extras);
+
+    const groupOf = r => groupName(r.p, r.prod);
+    const groups = [...new Set(m.cum.map(groupOf))].sort((a, b) => a.localeCompare(b, 'zh-CN'));
+    const people = [...new Set(m.cum.map(r => r.p))].sort((a, b) => a.localeCompare(b, 'zh-CN'));
+    function scoped(rows, useProduct) {
+      return rows.filter(r => (!poolState.group || groupOf(r) === poolState.group)
+        && (!poolState.person || r.p === poolState.person)
+        && (!useProduct || !poolState.product || r.prod === poolState.product));
+    }
+    function show(product, bucket) {
+      poolState.product = product; poolState.bucket = bucket || 'qualified'; poolState.open = true; poolState.page = 0; draw();
+    }
+    function draw() {
+      const cum = scoped(m.cum, false), day = scoped(m.day, false);
+      const total = sumRows(cum);
+      filters.replaceChildren(
+        select('项目组', [['', '全部项目组'], ...groups.map(g => [g, g])], poolState.group, v => {
+          poolState.group = v;
+          if (poolState.person && !m.cum.some(r => (!v || groupOf(r) === v) && r.p === poolState.person)) poolState.person = '';
+          poolState.page = 0; draw();
+        }),
+        select('发布人', [['', '全部发布人'], ...people.map(p => [p, p])], poolState.person, v => { poolState.person = v; poolState.page = 0; draw(); })
+      );
+      const figures = node('div', 'vdp-pool-figures');
+      figures.append(figure('达标帖子数', total.l3, 'posts'), figure('达标帖贡献播放量', total.l3v, 'plays'),
+        figure('未达标帖子数', total.belowPosts, 'belowPosts'), figure('未达标帖贡献播放量', total.belowPlays, 'belowPlays'));
+      overview.replaceChildren(figures);
+      const more = node('div', 'vdp-pool-figures');
+      more.dataset.zhihui = 'pool-extra';
+      more.append(figure('总发布', total.posted, 'posted'), figure('总播放', total.views, 'views'),
+        figure('≥300 播放视频', total.l2, 'l2'), figure('0 播视频', total.zero, 'zero'), figure('当日发布', sumRows(day).posted, 'dayPosted'));
+      overview.append(more);
+      overview.append(node('small', 'vdp-date', m.date + ' · 发布日 ' + rangeText(m) + ' · 新看板汇总 ' + num(total.posted) + ' 条'));
+      dimensions.replaceChildren();
+      for (const [mode, label] of [['product', '按产品'], ['group', '按项目组'], ['person', '按发布人']]) {
+        const toggle = button(label, '', () => { poolState.dimension = mode; poolState.page = 0; draw(); });
+        toggle.dataset.vdpDimension = mode;
+        toggle.setAttribute('aria-pressed', String(mode === poolState.dimension));
+        dimensions.append(toggle);
+      }
+      cards.replaceChildren(); breakdown.replaceChildren();
+      cards.hidden = poolState.dimension !== 'product';
+      if (poolState.dimension === 'product') {
+        for (const [key, label] of PRODUCTS) {
+          const values = sumRows(cum.filter(r => r.prod === key));
+          const todayPosted = sumRows(day.filter(r => r.prod === key)).posted;
+          const b = button('', 'vdp-card', () => show(key, 'qualified'));
+          b.dataset.product = key;
+          b.dataset.zhihuiProduct = key;
+          b.setAttribute('aria-expanded', String(poolState.open && poolState.product === key));
+          const cap = node('span', 'vdp-name', label);
+          cap.append(node('span', 'vdp-chevron', '查看帖子 ›'));
+          const nums = node('span', 'vdp-metrics');
+          nums.append(figure('当日发帖', todayPosted, 'published'), figure('达标帖子', values.l3, 'posts'), figure('达标帖播放量', values.l3v, 'plays'),
+            figure('总发布', values.posted, 'posted'), figure('总播放', values.views, 'views'), figure('未达标帖子', values.belowPosts, 'belowPosts'),
+            figure('未达标播放', values.belowPlays, 'belowPlays'), figure('≥300 播放', values.l2, 'l2'), figure('0 播', values.zero, 'zero'));
+          b.append(cap, nums);
+          cards.append(b);
+        }
+      } else {
+        const field = poolState.dimension;
+        const keyOf = field === 'group' ? groupOf : (r => r.p);
+        const names = new Map();
+        for (const r of cum) {
+          const k = keyOf(r);
+          if (!names.has(k)) names.set(k, {cum: [], day: []});
+          names.get(k).cum.push(r);
+        }
+        for (const r of day) { const k = keyOf(r); if (!names.has(k)) names.set(k, {cum: [], day: []}); names.get(k).day.push(r); }
+        const list = [...names].map(([name, v]) => ({name, ...sumRows(v.cum), today: sumRows(v.day).posted}))
+          .sort((a, b) => b.l3v - a.l3v || b.views - a.views || a.name.localeCompare(b.name, 'zh-CN'));
+        breakdown.append(table(field === 'group' ? '项目组达标汇总' : '发布人达标汇总',
+          [field === 'group' ? '项目组（负责人·商品）' : '发布人（负责人）', '当日发帖', '总发布', '总播放', '达标帖子', '达标帖播放量', '未达标帖子', '未达标播放', '≥300 播放', '0 播'],
+          list.map(e => {
+            const b = button(e.name, 'vdp-other', () => { poolState[field] = e.name; poolState.dimension = 'product'; show('', 'all'); });
+            b.dataset.owner = e.name;
+            return [b, num(e.today), num(e.posted), num(e.views), num(e.l3), num(e.l3v), num(e.belowPosts), num(e.belowPlays), num(e.l2), num(e.zero)];
+          })));
+      }
+      const actions = node('div', 'vdp-actions');
+      actions.append(button('3000+ 达标视频 · ' + num(m.videos.filter(v => scoped([v], false).length).length) + ' 条', 'vdp-other', () => show('', 'qualified')));
+      actions.append(button('归属待确认帖子 · ' + num(m.pending.filter(v => scoped([v], false).length).length) + ' 条', 'vdp-other', () => show('', 'pending')));
+      actions.append(button('查看全部帖子明细', 'vdp-other', () => show('', 'all')));
+      foot.replaceChildren(actions, node('p', 'vdp-note', sourceText(m)));
+      foot.append(node('p', 'vdp-note', '达标 = 单帖累计播放 ≥ 3,000；未达标 = 总发布 − 达标帖子，未达标播放 = 总播放 − 达标帖播放量，均由新看板汇总算出。项目组按新看板「负责人（商品）」列出。'));
+      detail.replaceChildren();
+      if (poolState.open) drawDetail();
+      drawExtras();
+    }
+    function drawDetail() {
+      const heading = node('div', 'vdp-head');
+      heading.append(node('h3', '', '帖子明细'), button('收起', 'vdp-other', () => { poolState.open = false; draw(); }));
+      const menus = node('div', 'vdp-filters');
+      const modes = [['qualified', '3000+ 达标视频'], ['pending', '归属待确认帖子'], ['published', '当日发布的达标/待确认帖子'], ['all', '全部列出的帖子']];
+      menus.append(
+        select('产品', [['', '全部产品'], ...PRODUCTS.map(([k, l]) => [k, l])], poolState.product, v => show(v, poolState.bucket)),
+        select('帖子范围', modes, poolState.bucket, v => show(poolState.product, v)));
+      const idOf = v => (String(v.url).match(/\/video\/(\d+)/) || [null, v.url])[1];
+      const vids = scoped(m.videos, true).map(v => ({...v, kind: '3000+ 达标'}));
+      const vidIds = new Set(vids.map(idOf));
+      // 同一条帖子同时出现在 videos 和 pending 时只列一次，标为 3000+ 达标
+      const pend = scoped(m.pending, true).filter(v => !vidIds.has(idOf(v))).map(v => ({...v, kind: '归属待确认'}));
+      let list;
+      if (poolState.bucket === 'qualified') list = vids;
+      else if (poolState.bucket === 'pending') list = pend;
+      else if (poolState.bucket === 'published') list = [...vids, ...pend].filter(v => v.d === date);
+      else list = [...vids, ...pend];
+      list = list.sort((a, b) => b.views - a.views || String(a.url).localeCompare(String(b.url)));
+      detail.append(heading, menus, node('p', 'vdp-note', '当前筛选 ' + num(list.length) + ' 条。只列出新看板提供逐条明细的 3000+ 达标视频和归属待确认帖子；未达标帖子源站仅提供汇总数、无逐条明细。'));
+      if (!list.length) return;
+      const size = 12, pages = Math.max(1, Math.ceil(list.length / size));
+      poolState.page = Math.min(poolState.page, pages - 1);
+      const scroll = node('div', 'vdp-scroll'), t = node('table', 'vdp-table');
+      t.setAttribute('aria-label', '产品流量池帖子明细');
+      const hr = t.createTHead().insertRow();
+      for (const h of ['帖子 / 账号 / 负责人', '产品', '发布日', '类型', '累计播放']) { const th = node('th', '', h); th.scope = 'col'; hr.append(th); }
+      const body = t.createTBody();
+      const nav = node('div', 'vdp-nav');
+      const back = button('上一页', '', () => { poolState.page--; paint(); });
+      const next = button('下一页', '', () => { poolState.page++; paint(); });
+      const status = node('span');
+      nav.append(back, status, next);
+      function paint() {
+        body.replaceChildren();
+        for (const v of list.slice(poolState.page * size, (poolState.page + 1) * size)) {
+          const tr = body.insertRow();
+          const id = (String(v.url).match(/\/video\/(\d+)/) || [])[1];
+          if (id) tr.dataset.postId = id;
+          const first = tr.insertCell();
+          first.append(link(v.url, v.title), node('small', '', '@' + v.acc + ' · ' + v.p + (v.cur ? ' · 当前负责人 ' + v.cur : '')));
+          tr.insertCell().textContent = prodName(v.prod);
+          tr.insertCell().textContent = v.d;
+          tr.insertCell().textContent = v.kind;
+          tr.insertCell().textContent = num(v.views);
+        }
+        back.disabled = poolState.page === 0;
+        next.disabled = poolState.page >= pages - 1;
+        status.textContent = (poolState.page + 1) + ' / ' + pages;
+      }
+      paint();
+      scroll.append(t);
+      detail.append(scroll);
+      if (pages > 1) detail.append(nav);
+    }
+    function drawExtras() {
+      extras.replaceChildren();
+      const days = [...new Set(m.cum.map(r => r.d))].sort().reverse();
+      const daily = node('details', 'vdp-daily');
+      daily.open = poolState.daily;
+      daily.addEventListener('toggle', () => { if (daily.isConnected) poolState.daily = daily.open; });
+      daily.append(node('summary', '', '新看板逐日明细（按发布日，' + rangeText(m) + '）'));
+      const cumScoped = scoped(m.cum, false);
+      daily.append(table('新看板逐日明细', ['发布日', '发布', '播放', '3000+ 条数', '3000+ 播放', '未达标条数', '未达标播放', '≥300 播放', '0 播'],
+        days.map(d => {
+          const s = sumRows(cumScoped.filter(r => r.d === d));
+          const b = onDate && d >= (m.z.displayFrom || '2026-12-16') ? button(d, 'vdp-other', () => onDate(d)) : d;
+          return [b, num(s.posted), num(s.views), num(s.l3), num(s.l3v), num(s.belowPosts), num(s.belowPlays), num(s.l2), num(s.zero)];
+        })));
+      extras.append(daily);
+      const accs = (m.z.accounts || []).filter(a => (!poolState.person || a.p === poolState.person)
+        && (!poolState.group || groupName(a.p, a.prod) === poolState.group));
+      if (accs.length) {
+        const box = node('details', 'vdp-accounts');
+        box.open = poolState.accounts;
+        box.addEventListener('toggle', () => { if (box.isConnected) poolState.accounts = box.open; });
+        const ge = accs.filter(a => a.avg >= 3000).length;
+        box.append(node('summary', '', '新看板水培账号（' + num(accs.length) + ' 个 · 均播 ≥ 3,000 的 ' + num(ge) + ' 个 · 帖子合计 ' + num(accs.reduce((s, a) => s + (a.posts || 0), 0)) + '）'));
+        box.append(table('新看板水培账号', ['账号', '负责人', '商品', '帖子数', '均播'],
+          [...accs].sort((a, b) => b.avg - a.avg || a.name.localeCompare(b.name)).map(a => [
+            link('https://www.tiktok.com/@' + encodeURIComponent(a.name), '@' + a.name), a.p, prodName(a.prod), num(a.posts), avgText(a.avg)])));
+        extras.append(box);
+      }
+    }
+    draw();
+    return root;
   };
 })();
 
@@ -3008,6 +3372,7 @@ button.mix-row:hover .mix-label,button.mix-row:focus-visible .mix-label{text-dec
     $('.kpis').after(panel);
   }
   function flowSnapshotLabel(date){
+    if(window.zhihuiOpsActive?.(db.videoFlow,date))return '新看板 zhihui-ops · 按发布日累计 · 截至 '+(db.videoFlow.zhihuiOps.asof||'');
     const stamp=new Date(db.videoFlow.latestSnapshotAt);
     const parts=Object.fromEntries(clock.formatToParts(stamp).map(p=>[p.type,p.value]));
     if([parts.year,parts.month,parts.day].join('-')===date)return '已存快照 '+parts.hour+':'+parts.minute+' · 北京时间';
@@ -3096,7 +3461,7 @@ button.mix-row:hover .mix-label,button.mix-row:focus-visible .mix-label{text-dec
     const report=activeReport();
     $('#nav').innerHTML=Object.entries(pages).map(([k,t])=>'<button data-page="'+k+'" class="navitem" '+(k===state.page?'aria-current="page"':'')+'>'+icon(k)+t+'</button>').join('');
     document.querySelectorAll('[data-page]').forEach(b=>b.onclick=()=>navigate(b.dataset.page));
-    $('#crumb').textContent=pages[state.page]+(state.scope==='vd'?(db.videoFlow.projectRoster?' · 已核新号小计':' · 样本预览'):'');
+    $('#crumb').textContent=pages[state.page]+(state.scope==='vd'?(window.zhihuiOpsActive?.(db.videoFlow,state.date)?' · 新看板按发布日累计':db.videoFlow.projectRoster?' · 已核新号小计':' · 样本预览'):'');
     $('#title').textContent=({overview:'每日经营总览',details:'销售明细',month:'月度经营分析',ledger:'逐日经营台账',sources:'数据来源与口径'})[state.page];
     const description=({overview:'',details:'逐行查看店铺、商品与财务字段，支持筛选和导出',month:'月初至该业务日累计',ledger:'按业务日统计，选择日期可进入总览',sources:'查看报表来源与指标定义'})[state.page];
     const isFlow=state.scope==='vd',isAds=state.scope==='chuhai';
